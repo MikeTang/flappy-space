@@ -9,6 +9,12 @@ const THRUST = -9.5;          // upward velocity on tap
 const MAX_FALL = 14;          // terminal velocity (down)
 const SHIP_SCALE = 2.5;
 
+// ─── Obstacle geometry ───────────────────────────────────────────────────────
+// Width of each obstacle column in canvas pixels
+const OBSTACLE_W = 70;
+// How many pixels of "jagged edge" protrude into the gap (purely visual)
+const GAP_FRINGE = 18;
+
 // ─── Starfield (created once, fractional coords) ─────────────────────────────
 const STAR_COUNT = 180;
 const stars = Array.from({ length: STAR_COUNT }, () => ({
@@ -26,6 +32,14 @@ interface Ship {
   x: number;
   y: number;
   vy: number; // vertical velocity (positive = down)
+}
+
+interface Obstacle {
+  x: number;      // left edge of the column (canvas px)
+  gapTop: number; // y where the gap starts
+  gapBottom: number; // y where the gap ends
+  scored: boolean;
+  seed: number;
 }
 
 // ─── Draw helpers (pure canvas) ──────────────────────────────────────────────
@@ -117,29 +131,137 @@ function drawAsteroid(
   ctx.restore();
 }
 
+/**
+ * Draw a solid asteroid-field wall pair.
+ *
+ * Top wall:    from y=0 down to gapTop   (fills the entire upper section)
+ * Bottom wall: from gapBottom up to y=H  (fills the entire lower section)
+ *
+ * The walls are filled with a dark stone gradient + a scattering of asteroid
+ * shapes on top for a rocky look.  A jagged fringe drawn at the gap edge
+ * gives the classic Flappy Bird "pipe tip" feel in asteroid style.
+ *
+ * Collision rect is exactly [x, 0, OBSTACLE_W, gapTop] and
+ * [x, gapBottom, OBSTACLE_W, H-gapBottom] — no approximation needed.
+ */
 function drawObstaclePair(
   ctx: CanvasRenderingContext2D,
   x: number,
   gapTop: number,
   gapBottom: number,
+  H: number,
   seed: number
 ) {
-  const w = 70;
+  const w = OBSTACLE_W;
+
+  // ── Solid wall fill (top) ──────────────────────────────────────────────
+  ctx.save();
+  // Clip to top wall rectangle so asteroids don't bleed into the gap
+  ctx.beginPath();
+  ctx.rect(x, 0, w, gapTop);
+  ctx.clip();
+
+  // Base rocky gradient
+  const topGrad = ctx.createLinearGradient(x, 0, x + w, 0);
+  topGrad.addColorStop(0, "#44403c");
+  topGrad.addColorStop(0.5, "#57534e");
+  topGrad.addColorStop(1, "#3c3836");
+  ctx.fillStyle = topGrad;
+  ctx.fillRect(x, 0, w, gapTop);
+
+  // Scatter asteroid rocks within the wall
+  const rng = seededRng(seed);
+  const topRockCount = Math.ceil(gapTop / 36) + 2;
+  for (let i = 0; i < topRockCount; i++) {
+    const rx = x + rng() * w;
+    const ry = rng() * gapTop;
+    const rr = 12 + rng() * 22;
+    drawAsteroid(ctx, rx, ry, rr, seed + i * 7);
+  }
+
+  ctx.restore();
+
+  // ── Solid wall fill (bottom) ───────────────────────────────────────────
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x, gapBottom, w, H - gapBottom);
+  ctx.clip();
+
+  const botGrad = ctx.createLinearGradient(x, 0, x + w, 0);
+  botGrad.addColorStop(0, "#44403c");
+  botGrad.addColorStop(0.5, "#57534e");
+  botGrad.addColorStop(1, "#3c3836");
+  ctx.fillStyle = botGrad;
+  ctx.fillRect(x, gapBottom, w, H - gapBottom);
+
+  const botRockCount = Math.ceil((H - gapBottom) / 36) + 2;
+  for (let i = 0; i < botRockCount; i++) {
+    const rx = x + rng() * w;
+    const ry = gapBottom + rng() * (H - gapBottom);
+    const rr = 12 + rng() * 22;
+    drawAsteroid(ctx, rx, ry, rr, seed + 99 + i * 7);
+  }
+
+  ctx.restore();
+
+  // ── Edge highlights (top/bottom wall borders) ─────────────────────────
+  ctx.strokeStyle = "#a8a29e";
+  ctx.lineWidth = 2;
+  // Top wall: right edge + bottom edge (gap-side)
+  ctx.beginPath();
+  ctx.moveTo(x + w, 0);
+  ctx.lineTo(x + w, gapTop);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x, gapTop);
+  ctx.lineTo(x + w, gapTop);
+  ctx.stroke();
+  // Bottom wall: right edge + top edge (gap-side)
+  ctx.beginPath();
+  ctx.moveTo(x + w, gapBottom);
+  ctx.lineTo(x + w, H);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x, gapBottom);
+  ctx.lineTo(x + w, gapBottom);
+  ctx.stroke();
+
+  // ── Jagged fringe rocks at gap edges (aesthetic detail) ──────────────
   const cx = x + w / 2;
-
-  const topRocks = [
-    { ox: 0, oy: gapTop - 30, r: 34 },
-    { ox: 10, oy: gapTop - 60, r: 26 },
-    { ox: -10, oy: gapTop - 50, r: 22 },
+  const fringeRng = seededRng(seed * 1.3 + 1);
+  // Top fringe: 3-4 rocks overhanging into the gap
+  const topFringeRocks = [
+    { ox: 0,   oy: gapTop - 10, r: 20 },
+    { ox: -16, oy: gapTop - 6,  r: 14 },
+    { ox: 18,  oy: gapTop - 5,  r: 16 },
+    { ox: 6,   oy: gapTop + 4,  r: 12 },
   ];
-  topRocks.forEach((a) => drawAsteroid(ctx, cx + a.ox, a.oy, a.r, seed));
+  topFringeRocks.forEach((a, i) => {
+    drawAsteroid(ctx, cx + a.ox, a.oy, a.r, seed + i * 13 + fringeRng() * 5);
+  });
 
-  const botRocks = [
-    { ox: 0, oy: gapBottom + 30, r: 34 },
-    { ox: 10, oy: gapBottom + 60, r: 26 },
-    { ox: -10, oy: gapBottom + 50, r: 22 },
+  // Bottom fringe
+  const botFringeRocks = [
+    { ox: 0,   oy: gapBottom + 10, r: 20 },
+    { ox: -16, oy: gapBottom + 6,  r: 14 },
+    { ox: 18,  oy: gapBottom + 5,  r: 16 },
+    { ox: 6,   oy: gapBottom - 4,  r: 12 },
   ];
-  botRocks.forEach((a) => drawAsteroid(ctx, cx + a.ox, a.oy, a.r, seed + 99));
+  botFringeRocks.forEach((a, i) => {
+    drawAsteroid(ctx, cx + a.ox, a.oy, a.r, seed + 99 + i * 13 + fringeRng() * 5);
+  });
+}
+
+/** Tiny deterministic pseudo-random number generator (Mulberry32). */
+function seededRng(seed: number): () => number {
+  let s = seed * 2654435761;
+  return () => {
+    s |= 0;
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 function drawScore(
@@ -161,20 +283,40 @@ function drawScore(
   ctx.fillText(`HI ${hi}`, W / 2, 82);
 }
 
-// ─── Ship collision radius (approximate, in canvas px) ───────────────────────
-const SHIP_HIT_W = 12 * SHIP_SCALE * 0.75;
-const SHIP_HIT_H = 6 * SHIP_SCALE * 0.75;
+// ─── Ship hitbox (half-extents in canvas px) ─────────────────────────────────
+// Slightly smaller than the sprite to be forgiving at the edges.
+const SHIP_HIT_W = 12 * SHIP_SCALE * 0.65; // half-width
+const SHIP_HIT_H = 6  * SHIP_SCALE * 0.65; // half-height
 
-// Simplified AABB vs asteroid circle (with generous margin)
-function collidesWithAsteroid(
-  ship: Ship,
-  ax: number,
-  ay: number,
-  ar: number
-): boolean {
-  const dx = Math.abs(ship.x - ax);
-  const dy = Math.abs(ship.y - ay);
-  return dx < SHIP_HIT_W + ar * 0.7 && dy < SHIP_HIT_H + ar * 0.7;
+/**
+ * Returns true when the ship AABB overlaps with an obstacle column.
+ *
+ * The obstacle is a solid wall:
+ *   - top wall:    x .. x+OBSTACLE_W,  0 .. gapTop
+ *   - bottom wall: x .. x+OBSTACLE_W,  gapBottom .. H
+ *
+ * We add GAP_FRINGE pixels of extra collision depth at the gap edges so the
+ * visual fringe rocks are lethal (they extend slightly into the gap).
+ */
+function collidesWithObstacle(ship: Ship, obs: Obstacle): boolean {
+  const shipLeft  = ship.x - SHIP_HIT_W;
+  const shipRight = ship.x + SHIP_HIT_W;
+  const shipTop   = ship.y - SHIP_HIT_H;
+  const shipBottom = ship.y + SHIP_HIT_H;
+
+  const obsLeft  = obs.x;
+  const obsRight = obs.x + OBSTACLE_W;
+
+  // Broad-phase: x overlap required
+  if (shipRight < obsLeft || shipLeft > obsRight) return false;
+
+  // Top wall collision (wall occupies y: 0 → gapTop + fringe)
+  if (shipTop < obs.gapTop + GAP_FRINGE) return true;
+
+  // Bottom wall collision (wall occupies y: gapBottom - fringe → H)
+  if (shipBottom > obs.gapBottom - GAP_FRINGE) return true;
+
+  return false;
 }
 
 // ─── Main component ───────────────────────────────────────────────────────────
@@ -189,14 +331,6 @@ export default function FlappyGame() {
   const hiScoreRef = useRef(0);
   const rafRef = useRef<number | null>(null);
 
-  // Obstacles: { x, gapTop, gapBottom, scored, seed }
-  interface Obstacle {
-    x: number;
-    gapTop: number;
-    gapBottom: number;
-    scored: boolean;
-    seed: number;
-  }
   const obstaclesRef = useRef<Obstacle[]>([]);
 
   // ── Load high score on mount ─────────────────────────────────────────────
@@ -212,7 +346,6 @@ export default function FlappyGame() {
     if (!canvas) return;
 
     if (stateRef.current === "idle") {
-      // Initialise ship position to centre-left
       shipRef.current = {
         x: canvas.width * 0.22,
         y: canvas.height * 0.5,
@@ -226,7 +359,6 @@ export default function FlappyGame() {
       shipRef.current.vy = THRUST;
     }
     // Dead state: ignore thrust — player must see the score first.
-    // Clicks on the "tap to restart" text will reset via the restart handler.
   }, []);
 
   // ── Restart (called from UI overlay after death) ─────────────────────────
@@ -251,7 +383,6 @@ export default function FlappyGame() {
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    // Resize canvas to viewport
     function resize() {
       if (!canvas) return;
       canvas.width = window.innerWidth;
@@ -260,18 +391,39 @@ export default function FlappyGame() {
     resize();
     window.addEventListener("resize", resize);
 
-    // Obstacle generation params (updated each tick for speed)
-    const BASE_SPEED = 3.5;
-    const BASE_SPACING = 340; // pixels between obstacle x positions
-    const MIN_GAP = 130;      // minimum gap height in pixels
+    // ── Difficulty scaling ─────────────────────────────────────────────────
+    // Four tiers so the player feels a clear ramp-up:
+    //   Tier 0 (score 0-1):  slow, wide gap
+    //   Tier 1 (score 2-5):  a little faster, slightly narrower
+    //   Tier 2 (score 6-11): faster, noticeably tighter
+    //   Tier 3 (score 12-19): quite fast, tight
+    //   Tier 4 (score 20+):  maximum speed, minimum gap
+    const BASE_SPEED   = 3.5;  // px/frame
+    const BASE_SPACING = 340;  // px between obstacle left edges
+    const MIN_GAP      = 130;  // absolute floor on gap height (px)
+
+    function obstacleSpeed(): number {
+      const s = scoreRef.current;
+      if (s >= 20) return BASE_SPEED + 3.5;
+      if (s >= 12) return BASE_SPEED + 2.5;
+      if (s >= 6)  return BASE_SPEED + 1.5;
+      if (s >= 2)  return BASE_SPEED + 0.7;
+      return BASE_SPEED;
+    }
+
+    function obstacleSpacing(): number {
+      const s = scoreRef.current;
+      if (s >= 20) return BASE_SPACING - 80;
+      if (s >= 12) return BASE_SPACING - 50;
+      if (s >= 6)  return BASE_SPACING - 25;
+      return BASE_SPACING;
+    }
 
     function spawnObstacle() {
       if (!canvas) return;
       const H = canvas.height;
-      const gapH = Math.max(
-        MIN_GAP,
-        H * 0.28 - scoreRef.current * 1.2
-      );
+      // Gap shrinks as score climbs (clamped to MIN_GAP)
+      const gapH = Math.max(MIN_GAP, H * 0.28 - scoreRef.current * 1.2);
       const margin = H * 0.12;
       const gapTop = margin + Math.random() * (H - gapH - margin * 2);
       const gapBottom = gapTop + gapH;
@@ -280,28 +432,11 @@ export default function FlappyGame() {
         gapTop,
         gapBottom,
         scored: false,
-        seed: Math.random() * 100,
+        seed: Math.random() * 1000,
       });
     }
 
-    function obstacleSpeed(): number {
-      const s = scoreRef.current;
-      if (s >= 20) return BASE_SPEED + 3.5;
-      if (s >= 12) return BASE_SPEED + 2.5;
-      if (s >= 6) return BASE_SPEED + 1.5;
-      if (s >= 2) return BASE_SPEED + 0.7;
-      return BASE_SPEED;
-    }
-
-    function obstacleSpacing(): number {
-      const s = scoreRef.current;
-      if (s >= 20) return BASE_SPACING - 80;
-      if (s >= 12) return BASE_SPACING - 50;
-      if (s >= 6) return BASE_SPACING - 25;
-      return BASE_SPACING;
-    }
-
-    let lastObstacleX = Infinity; // track rightmost obstacle for spacing
+    let lastObstacleX = Infinity;
 
     function tick() {
       const W = canvas!.width;
@@ -314,21 +449,17 @@ export default function FlappyGame() {
       drawStars(ctx!, W, H, t);
 
       if (state === "idle") {
-        // Demo: gently bobbing ship + static obstacles preview
+        // Idle demo: bobbing ship + static obstacle preview
         const sx = W * 0.22;
         const sy = H * 0.5 + Math.sin(t * 0.002) * 18;
         const angle = Math.sin(t * 0.002) * 0.18;
         drawShip(ctx!, sx, sy, angle);
 
-        const demoObs = [
-          { x: 0.65, gapFrac: 0.35, gapSize: 0.22 },
-          { x: 0.9, gapFrac: 0.55, gapSize: 0.22 },
+        const demoObs: Obstacle[] = [
+          { x: W * 0.65 - OBSTACLE_W / 2, gapTop: H * 0.35, gapBottom: H * 0.35 + H * 0.22, scored: false, seed: 42 },
+          { x: W * 0.90 - OBSTACLE_W / 2, gapTop: H * 0.55, gapBottom: H * 0.55 + H * 0.22, scored: false, seed: 137 },
         ];
-        demoObs.forEach((o, i) => {
-          const gapTop = H * o.gapFrac;
-          const gapBottom = gapTop + H * o.gapSize;
-          drawObstaclePair(ctx!, W * o.x - 35, gapTop, gapBottom, i * 50);
-        });
+        demoObs.forEach((o) => drawObstaclePair(ctx!, o.x, o.gapTop, o.gapBottom, H, o.seed));
 
         drawScore(ctx!, W, 0, hiScoreRef.current);
         tickRef.current++;
@@ -343,23 +474,20 @@ export default function FlappyGame() {
         ship.vy = Math.min(ship.vy + GRAVITY, MAX_FALL);
         ship.y += ship.vy;
 
-        // ── Obstacles ────────────────────────────────────────────────────
-        const speed = obstacleSpeed();
+        // ── Obstacles: spawn, move, score ─────────────────────────────
+        const speed   = obstacleSpeed();
         const spacing = obstacleSpacing();
+        const obs     = obstaclesRef.current;
 
-        // Find rightmost obstacle x for spacing check
-        const obs = obstaclesRef.current;
-        lastObstacleX =
-          obs.length > 0 ? Math.max(...obs.map((o) => o.x)) : -Infinity;
-
+        lastObstacleX = obs.length > 0 ? Math.max(...obs.map((o) => o.x)) : -Infinity;
         if (lastObstacleX < W - spacing) {
           spawnObstacle();
         }
 
-        // Move + score + collect
         for (const o of obs) {
           o.x -= speed;
-          if (!o.scored && o.x + 35 < ship.x) {
+          // Score a point once the ship's nose clears the right edge of the column
+          if (!o.scored && o.x + OBSTACLE_W < ship.x) {
             o.scored = true;
             scoreRef.current++;
             if (scoreRef.current > hiScoreRef.current) {
@@ -368,38 +496,25 @@ export default function FlappyGame() {
             }
           }
         }
-        // Remove off-screen
-        obstaclesRef.current = obs.filter((o) => o.x > -200);
 
-        // ── Collision detection ──────────────────────────────────────────
-        const cx = ship.x + 35; // obstacle centre x
+        // Cull off-screen obstacles
+        obstaclesRef.current = obs.filter((o) => o.x > -OBSTACLE_W - 20);
+
+        // ── Collision detection ───────────────────────────────────────
         let hit = false;
 
-        // Floor / ceiling
-        if (ship.y + SHIP_HIT_H > H || ship.y - SHIP_HIT_H < 0) hit = true;
+        // 1. Floor & ceiling (ship centre exits the viewport)
+        if (ship.y + SHIP_HIT_H > H || ship.y - SHIP_HIT_H < 0) {
+          hit = true;
+        }
 
+        // 2. Obstacle walls — simple AABB against the solid columns
         if (!hit) {
           for (const o of obstaclesRef.current) {
-            const ocx = o.x + 35;
-            if (Math.abs(ship.x - ocx) > SHIP_HIT_W + 40) continue; // broad phase
-
-            const topRocks = [
-              { ox: 0, oy: o.gapTop - 30, r: 34 },
-              { ox: 10, oy: o.gapTop - 60, r: 26 },
-              { ox: -10, oy: o.gapTop - 50, r: 22 },
-            ];
-            const botRocks = [
-              { ox: 0, oy: o.gapBottom + 30, r: 34 },
-              { ox: 10, oy: o.gapBottom + 60, r: 26 },
-              { ox: -10, oy: o.gapBottom + 50, r: 22 },
-            ];
-            for (const a of [...topRocks, ...botRocks]) {
-              if (collidesWithAsteroid(ship, ocx + a.ox, a.oy, a.r)) {
-                hit = true;
-                break;
-              }
+            if (collidesWithObstacle(ship, o)) {
+              hit = true;
+              break;
             }
-            if (hit) break;
           }
         }
 
@@ -408,18 +523,19 @@ export default function FlappyGame() {
         }
       }
 
-      // ── Draw obstacles ───────────────────────────────────────────────────
+      // ── Draw obstacles (always, so they show during dead frame too) ───
       for (const o of obstaclesRef.current) {
-        drawObstaclePair(ctx!, o.x, o.gapTop, o.gapBottom, o.seed);
+        drawObstaclePair(ctx!, o.x, o.gapTop, o.gapBottom, H, o.seed);
       }
 
-      // ── Draw ship ────────────────────────────────────────────────────────
-      const shipAngle = state === "dead"
-        ? Math.PI / 3  // nose-down crash pose
-        : Math.min(Math.max(ship.vy * 0.065, -0.4), 0.55);
+      // ── Draw ship ────────────────────────────────────────────────────
+      const shipAngle =
+        state === "dead"
+          ? Math.PI / 3 // nose-down crash pose
+          : Math.min(Math.max(ship.vy * 0.065, -0.4), 0.55);
       drawShip(ctx!, ship.x, ship.y, shipAngle);
 
-      // ── Score HUD ────────────────────────────────────────────────────────
+      // ── Score HUD ────────────────────────────────────────────────────
       drawScore(ctx!, W, scoreRef.current, hiScoreRef.current);
 
       tickRef.current++;
@@ -450,22 +566,22 @@ export default function FlappyGame() {
   const handleCanvasInteract = useCallback(
     (e: React.MouseEvent | React.TouchEvent) => {
       e.preventDefault();
-      if (stateRef.current === "dead") restart();
-      else thrust();
+      if (stateRef.current === "dead") return; // let overlay handle it
+      thrust();
     },
-    [thrust, restart]
+    [thrust]
   );
 
   return (
     <div style={{ position: "relative", width: "100vw", height: "100vh", overflow: "hidden", background: "#000" }}>
       <canvas
         ref={canvasRef}
-        style={{ display: "block", width: "100vw", height: "100vh" }}
+        style={{ display: "block", width: "100%", height: "100%" }}
         onClick={handleCanvasInteract}
         onTouchStart={handleCanvasInteract}
       />
 
-      {/* UI overlay — start screen */}
+      {/* UI overlay — rendered on top of canvas */}
       <div
         style={{
           position: "absolute",
@@ -477,31 +593,36 @@ export default function FlappyGame() {
           pointerEvents: "none",
         }}
       >
-        {/* Start screen */}
-        <StartScreen hiScore={hiScoreRef} stateRef={stateRef} onStart={thrust} />
-        {/* Dead screen */}
-        <DeadScreen stateRef={stateRef} scoreRef={scoreRef} hiScoreRef={hiScoreRef} onRestart={restart} />
+        <StartScreen
+          stateRef={stateRef}
+          hiScore={hiScoreRef}
+          onStart={thrust}
+        />
+        <DeadScreen
+          stateRef={stateRef}
+          scoreRef={scoreRef}
+          hiScoreRef={hiScoreRef}
+          onRestart={restart}
+        />
       </div>
     </div>
   );
 }
 
 // ─── Start Screen overlay ─────────────────────────────────────────────────────
-// Uses refs so it re-renders via a polling trick keyed to stateRef
 import { useState } from "react";
 
 function StartScreen({
-  hiScore,
   stateRef,
+  hiScore,
   onStart,
 }: {
-  hiScore: React.MutableRefObject<number>;
   stateRef: React.MutableRefObject<GameState>;
+  hiScore: React.MutableRefObject<number>;
   onStart: () => void;
 }) {
   const [, forceRender] = useState(0);
 
-  // Poll state every 100 ms to reflect transitions
   useEffect(() => {
     const id = setInterval(() => forceRender((n) => n + 1), 100);
     return () => clearInterval(id);
