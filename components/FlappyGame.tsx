@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useCallback } from "react";
+import { useEffect, useRef, useCallback, useState } from "react";
 import { loadData, saveData } from "@/lib/storage";
 
 // ─── Physics constants ───────────────────────────────────────────────────────
@@ -24,6 +24,30 @@ const stars = Array.from({ length: STAR_COUNT }, () => ({
   brightness: Math.random() * 0.7 + 0.3,
   twinkle: Math.random() * Math.PI * 2,
 }));
+
+// ─── Difficulty tiers ─────────────────────────────────────────────────────────
+// Each tier has a score threshold, label, speed bonus, and gap reduction factor.
+// Tiers are checked in reverse order so we always match the highest applicable tier.
+const DIFFICULTY_TIERS = [
+  { minScore: 20, tier: 3, label: "SECTOR 4",   speedBonus: 3.0,  gapMult: 0.82 },
+  { minScore: 10, tier: 2, label: "SECTOR 3",   speedBonus: 1.8,  gapMult: 0.89 },
+  { minScore:  5, tier: 1, label: "SECTOR 2",   speedBonus: 0.9,  gapMult: 0.94 },
+  { minScore:  0, tier: 0, label: "SECTOR 1",   speedBonus: 0.0,  gapMult: 1.00 },
+] as const;
+
+type DifficultyTier = (typeof DIFFICULTY_TIERS)[number];
+
+const BASE_SPEED    = 3.5;  // px/frame at tier 0
+const BASE_SPACING  = 340;  // px between obstacle left edges at tier 0
+const BASE_GAP_FRAC = 0.28; // gap as fraction of canvas height at tier 0
+const MIN_GAP       = 130;  // absolute floor (px)
+
+function getTier(score: number): DifficultyTier {
+  for (const t of DIFFICULTY_TIERS) {
+    if (score >= t.minScore) return t;
+  }
+  return DIFFICULTY_TIERS[DIFFICULTY_TIERS.length - 1];
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 type GameState = "idle" | "playing" | "dead";
@@ -284,19 +308,13 @@ function drawScore(
 }
 
 // ─── Ship hitbox (half-extents in canvas px) ─────────────────────────────────
-// Slightly smaller than the sprite to be forgiving at the edges.
-const SHIP_HIT_W = 12 * SHIP_SCALE * 0.65; // half-width
-const SHIP_HIT_H = 6  * SHIP_SCALE * 0.65; // half-height
+// Slightly smaller than the visual sprite for forgiving collisions.
+const SHIP_HIT_W = SHIP_SCALE * 5;
+const SHIP_HIT_H = SHIP_SCALE * 4;
 
 /**
- * Returns true when the ship AABB overlaps with an obstacle column.
- *
- * The obstacle is a solid wall:
- *   - top wall:    x .. x+OBSTACLE_W,  0 .. gapTop
- *   - bottom wall: x .. x+OBSTACLE_W,  gapBottom .. H
- *
- * We add GAP_FRINGE pixels of extra collision depth at the gap edges so the
- * visual fringe rocks are lethal (they extend slightly into the gap).
+ * AABB collision test between the ship's hitbox and one obstacle column pair.
+ * Fringe rocks extend GAP_FRINGE pixels into the nominal gap on each side.
  */
 function collidesWithObstacle(ship: Ship, obs: Obstacle): boolean {
   const shipLeft  = ship.x - SHIP_HIT_W;
@@ -330,8 +348,29 @@ export default function FlappyGame() {
   const scoreRef = useRef(0);
   const hiScoreRef = useRef(0);
   const rafRef = useRef<number | null>(null);
-
   const obstaclesRef = useRef<Obstacle[]>([]);
+
+  // ── Difficulty tier tracking ─────────────────────────────────────────────
+  // currentTierRef tracks which tier is active; levelUpCallback is called
+  // by the game loop when the tier advances so the React overlay can show the banner.
+  const currentTierRef = useRef<number>(-1); // -1 = not yet set (game not started)
+  const levelUpCallbackRef = useRef<((label: string) => void) | null>(null);
+
+  // ── Level-Up banner state (React-side) ──────────────────────────────────
+  const [levelUpLabel, setLevelUpLabel] = useState<string | null>(null);
+  const levelUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Wire the callback so the game loop can trigger the banner
+  useEffect(() => {
+    levelUpCallbackRef.current = (label: string) => {
+      setLevelUpLabel(label);
+      if (levelUpTimerRef.current) clearTimeout(levelUpTimerRef.current);
+      levelUpTimerRef.current = setTimeout(() => setLevelUpLabel(null), 1800);
+    };
+    return () => {
+      if (levelUpTimerRef.current) clearTimeout(levelUpTimerRef.current);
+    };
+  }, []);
 
   // ── Load high score on mount ─────────────────────────────────────────────
   useEffect(() => {
@@ -354,6 +393,7 @@ export default function FlappyGame() {
       obstaclesRef.current = [];
       scoreRef.current = 0;
       tickRef.current = 0;
+      currentTierRef.current = -1; // reset so tier 0 fires on first score check
       stateRef.current = "playing";
     } else if (stateRef.current === "playing") {
       shipRef.current.vy = THRUST;
@@ -373,6 +413,7 @@ export default function FlappyGame() {
     obstaclesRef.current = [];
     scoreRef.current = 0;
     tickRef.current = 0;
+    currentTierRef.current = -1;
     stateRef.current = "playing";
   }, []);
 
@@ -391,39 +432,26 @@ export default function FlappyGame() {
     resize();
     window.addEventListener("resize", resize);
 
-    // ── Difficulty scaling ─────────────────────────────────────────────────
-    // Four tiers so the player feels a clear ramp-up:
-    //   Tier 0 (score 0-1):  slow, wide gap
-    //   Tier 1 (score 2-5):  a little faster, slightly narrower
-    //   Tier 2 (score 6-11): faster, noticeably tighter
-    //   Tier 3 (score 12-19): quite fast, tight
-    //   Tier 4 (score 20+):  maximum speed, minimum gap
-    const BASE_SPEED   = 3.5;  // px/frame
-    const BASE_SPACING = 340;  // px between obstacle left edges
-    const MIN_GAP      = 130;  // absolute floor on gap height (px)
-
+    // ── Helpers that read difficulty from current score ───────────────────
     function obstacleSpeed(): number {
-      const s = scoreRef.current;
-      if (s >= 20) return BASE_SPEED + 3.5;
-      if (s >= 12) return BASE_SPEED + 2.5;
-      if (s >= 6)  return BASE_SPEED + 1.5;
-      if (s >= 2)  return BASE_SPEED + 0.7;
-      return BASE_SPEED;
+      const t = getTier(scoreRef.current);
+      return BASE_SPEED + t.speedBonus;
     }
 
     function obstacleSpacing(): number {
-      const s = scoreRef.current;
-      if (s >= 20) return BASE_SPACING - 80;
-      if (s >= 12) return BASE_SPACING - 50;
-      if (s >= 6)  return BASE_SPACING - 25;
-      return BASE_SPACING;
+      const t = getTier(scoreRef.current);
+      // Spacing shrinks a little at higher tiers (more frequent obstacles)
+      const spacingReduction = [0, 15, 35, 60][t.tier];
+      return BASE_SPACING - spacingReduction;
     }
 
     function spawnObstacle() {
       if (!canvas) return;
       const H = canvas.height;
-      // Gap shrinks as score climbs (clamped to MIN_GAP)
-      const gapH = Math.max(MIN_GAP, H * 0.28 - scoreRef.current * 1.2);
+      const t = getTier(scoreRef.current);
+      // Gap shrinks via gapMult; also a small per-point reduction; floored at MIN_GAP
+      const nominalGap = H * BASE_GAP_FRAC * t.gapMult - scoreRef.current * 0.6;
+      const gapH = Math.max(MIN_GAP, nominalGap);
       const margin = H * 0.12;
       const gapTop = margin + Math.random() * (H - gapH - margin * 2);
       const gapBottom = gapTop + gapH;
@@ -434,6 +462,19 @@ export default function FlappyGame() {
         scored: false,
         seed: Math.random() * 1000,
       });
+    }
+
+    // ── Check for tier advancement and fire banner ────────────────────────
+    function checkTierAdvancement() {
+      const newTier = getTier(scoreRef.current);
+      if (newTier.tier > currentTierRef.current) {
+        currentTierRef.current = newTier.tier;
+        // Don't show banner for tier 0 at game start (score 0 → 1 first point)
+        // but DO show it for every subsequent tier.
+        if (newTier.tier > 0) {
+          levelUpCallbackRef.current?.(newTier.label);
+        }
+      }
     }
 
     let lastObstacleX = Infinity;
@@ -494,6 +535,8 @@ export default function FlappyGame() {
               hiScoreRef.current = scoreRef.current;
               saveData("flappy-hi-score", hiScoreRef.current).catch(() => {});
             }
+            // Check if this score bump advances us to a new difficulty tier
+            checkTierAdvancement();
           }
         }
 
@@ -604,14 +647,72 @@ export default function FlappyGame() {
           hiScoreRef={hiScoreRef}
           onRestart={restart}
         />
+        <LevelUpBanner label={levelUpLabel} />
       </div>
     </div>
   );
 }
 
-// ─── Start Screen overlay ─────────────────────────────────────────────────────
-import { useState } from "react";
+// ─── Level-Up Banner ──────────────────────────────────────────────────────────
+// Briefly displayed when the player crosses a difficulty tier threshold.
+// Fades in quickly and fades out automatically after ~1.8 s.
+function LevelUpBanner({ label }: { label: string | null }) {
+  if (!label) return null;
 
+  return (
+    <div
+      style={{
+        position: "absolute",
+        top: "20%",
+        left: "50%",
+        transform: "translateX(-50%)",
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        gap: 6,
+        animation: "levelUpPop 0.25s ease-out",
+        pointerEvents: "none",
+      }}
+    >
+      <div
+        style={{
+          fontFamily: "'Courier New', monospace",
+          letterSpacing: "0.15em",
+          textTransform: "uppercase",
+          color: "#34d399",
+          fontSize: "clamp(1.1rem, 3.5vw, 1.6rem)",
+          fontWeight: "bold",
+          textShadow: "0 0 18px #34d399, 0 0 36px #059669",
+          whiteSpace: "nowrap",
+        }}
+      >
+        ⬆ LEVEL UP!
+      </div>
+      <div
+        style={{
+          fontFamily: "'Courier New', monospace",
+          letterSpacing: "0.2em",
+          textTransform: "uppercase",
+          color: "#fde047",
+          fontSize: "clamp(0.85rem, 2.5vw, 1.1rem)",
+          textShadow: "0 0 12px #facc15",
+          whiteSpace: "nowrap",
+        }}
+      >
+        {label}
+      </div>
+      <style>{`
+        @keyframes levelUpPop {
+          0%   { opacity: 0; transform: translateX(-50%) scale(0.7); }
+          60%  { opacity: 1; transform: translateX(-50%) scale(1.08); }
+          100% { transform: translateX(-50%) scale(1); }
+        }
+      `}</style>
+    </div>
+  );
+}
+
+// ─── Start Screen overlay ─────────────────────────────────────────────────────
 function StartScreen({
   stateRef,
   hiScore,
@@ -654,21 +755,18 @@ function StartScreen({
       >
         🚀 FLAPPY SPACE
       </div>
-
       <div
         style={{
           fontFamily: "'Courier New', monospace",
           letterSpacing: "0.1em",
           textTransform: "uppercase",
           color: "#93c5fd",
-          fontSize: "1.125rem",
-          marginTop: 8,
+          fontSize: "clamp(0.75rem, 2vw, 1rem)",
           textShadow: "0 0 10px #93c5fd",
         }}
       >
         Navigate the asteroid field
       </div>
-
       <button
         onClick={(e) => { e.stopPropagation(); onStart(); }}
         style={{
@@ -680,16 +778,15 @@ function StartScreen({
           textTransform: "uppercase",
           color: "#000",
           fontWeight: "bold",
-          fontSize: "1.25rem",
+          fontSize: "clamp(0.85rem, 2.5vw, 1.2rem)",
           cursor: "pointer",
+          border: "none",
           background: "linear-gradient(135deg, #facc15, #f97316)",
           boxShadow: "0 0 24px #facc1580",
-          border: "none",
         }}
       >
         TAP / CLICK / SPACE TO START
       </button>
-
       <div
         style={{
           fontFamily: "'Courier New', monospace",
@@ -795,25 +892,13 @@ function DeadScreen({
           fontWeight: "bold",
           fontSize: "1.125rem",
           cursor: "pointer",
+          border: "none",
           background: "linear-gradient(135deg, #facc15, #f97316)",
           boxShadow: "0 0 24px #facc1580",
-          border: "none",
         }}
       >
-        TAP / CLICK / SPACE TO RETRY
+        🚀 PLAY AGAIN
       </button>
-
-      <div
-        style={{
-          fontFamily: "'Courier New', monospace",
-          letterSpacing: "0.1em",
-          textTransform: "uppercase",
-          color: "#9ca3af",
-          fontSize: "0.875rem",
-        }}
-      >
-        🏆 BEST: <span style={{ color: "#facc15" }}>{hiScoreRef.current}</span>
-      </div>
     </div>
   );
 }
