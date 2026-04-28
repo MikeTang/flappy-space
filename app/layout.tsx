@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Your Work Buddies app",
-  description: "Built with the Work Buddies team.",
+  title: "Flappy Space",
+  description: "Navigate the asteroid field — a space-themed Flappy Bird clone.",
 };
 
 export default function RootLayout({
@@ -11,7 +11,16 @@ export default function RootLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="en">
-      <body className="min-h-screen bg-neutral-50 text-neutral-900 antialiased">
+      <body
+        style={{
+          margin: 0,
+          padding: 0,
+          width: "100%",
+          height: "100%",
+          overflow: "hidden",
+          background: "#000",
+        }}
+      >
         {children}
       </body>
     </html>
