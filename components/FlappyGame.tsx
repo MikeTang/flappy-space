@@ -358,6 +358,7 @@ export default function FlappyGame() {
 
   // ── Level-Up banner state (React-side) ──────────────────────────────────
   const [levelUpLabel, setLevelUpLabel] = useState<string | null>(null);
+  const [hiScore, setHiScore] = useState(0); // mirrors hiScoreRef for React overlays
   const levelUpTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Wire the callback so the game loop can trigger the banner
@@ -375,7 +376,7 @@ export default function FlappyGame() {
   // ── Load high score on mount ─────────────────────────────────────────────
   useEffect(() => {
     loadData<number>("flappy-hi-score").then((v) => {
-      if (v != null && typeof v === "number") hiScoreRef.current = v;
+      if (v != null && typeof v === "number") { hiScoreRef.current = v; setHiScore(v); }
     });
   }, []);
 
